@@ -1,0 +1,5 @@
+node_modules
+dist
+public/models/*.gguf
+.DS_Store
+*.log
