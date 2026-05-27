@@ -349,8 +349,110 @@ header .tagline {
 
 #composer {
   display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#composer .composer-row {
+  display: flex;
   gap: 10px;
   align-items: flex-end;
+}
+
+#attach {
+  flex-shrink: 0;
+  width: 46px;
+  height: 46px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--panel);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 50rem;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  padding: 0;
+}
+
+#attach:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: #fff;
+}
+
+#attach:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+#attachment-area[hidden] {
+  display: none;
+}
+
+.attachment-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 50rem;
+  padding: 6px 6px 6px 14px;
+  max-width: 100%;
+  align-self: flex-start;
+  box-shadow: 0 2px 8px rgba(36, 36, 36, 0.05);
+}
+
+.attachment-pill.truncated {
+  border-color: var(--butter-deep);
+  background: #fffbe3;
+}
+
+.attachment-pill.pending .att-name {
+  font-style: italic;
+  color: var(--muted);
+}
+
+.attachment-pill .att-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.attachment-pill .att-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 420px;
+}
+
+.attachment-pill .att-size {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.attachment-pill .att-remove {
+  appearance: none;
+  background: transparent;
+  border: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  cursor: pointer;
+  font-size: 18px;
+  color: var(--muted);
+  line-height: 1;
+  padding: 0;
+  transition: all 0.15s ease;
+}
+
+.attachment-pill .att-remove:hover {
+  background: rgba(36, 36, 36, 0.08);
+  color: var(--ink);
 }
 
 #input {
@@ -423,6 +525,13 @@ header .tagline {
   }
   #send {
     padding: 12px 20px;
+  }
+  #attach {
+    width: 40px;
+    height: 40px;
+  }
+  .attachment-pill .att-name {
+    max-width: 220px;
   }
   #tier-switcher button {
     padding: 6px 12px;
