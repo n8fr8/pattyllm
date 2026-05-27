@@ -189,6 +189,27 @@ header .tagline {
   color: var(--muted);
 }
 
+/* Compact engine (GPU/CPU) indicator. Hidden on desktop — the #status badge
+   already shows the engine there — and revealed on narrow screens (where
+   #status is hidden) via the mobile media query below. */
+#engine-badge {
+  display: none;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  padding: 4px 10px;
+  border-radius: 50rem;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+}
+
+#engine-badge[data-kind='gpu'] {
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
 #accuracy-warning {
   margin: 0;
   padding: 10px 16px;
@@ -534,6 +555,12 @@ header .tagline {
   }
   #status {
     display: none;
+  }
+  /* #status is hidden on mobile, so surface the engine here instead. */
+  #engine-badge:not(:empty) {
+    display: inline-flex;
+    align-items: center;
+    margin-left: auto;
   }
   #send {
     padding: 12px 20px;

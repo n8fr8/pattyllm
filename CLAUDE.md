@@ -41,16 +41,23 @@ public/                    Served verbatim by Vite. Files here are NOT
   models/*.gguf            runtime by their original filenames.
 
 src/
-  main.ts                  App entry. Wllama init, model catalog, switcher,
-                           chat loop.
+  main.ts                  App entry. Model catalog, switcher, engine
+                           selection, chat loop. Talks only to an `Engine`.
+  engines/
+    types.ts               Engine interface, hasWebGPU(), text-budgeting.
+    wllamaEngine.ts        CPU backend (wllama/WASM). Owns the OPFS-vs-blob
+                           load branch and tokenize/detokenize budgeting.
+    webllmEngine.ts        GPU backend (WebLLM/WebGPU, MLC). Local appConfig.
   style.css                All styling. Imports fonts via relative url().
   assets/fonts/*.woff2     Fonts live HERE (not in public/) so Vite's CSS
                            asset pipeline fingerprints them and rewrites
                            the url() references correctly.
 
 scripts/
-  download-model.sh        Fetches all three GGUFs. Must stay in sync with
-                           the MODELS catalog in src/main.ts.
+  download-model.sh        Fetches all three GGUFs (CPU). Must stay in sync
+                           with the MODELS catalog in src/main.ts.
+  download-mlc-model.sh    Fetches the MLC weights + WebGPU lib (GPU) into
+                           public/mlc/. Pinned to the installed web-llm.
 
 vite.config.ts             base: './', COOP/COEP headers for dev+preview,
                            viteStaticCopy to copy wllama WASM into dist/.
@@ -76,10 +83,15 @@ build). User confirmed on 2026-04-14 that all three load and generate.
 
 **Switch flow** (`loadTier()` in `main.ts`):
 1. Disable UI + clear chat history
-2. If a model is loaded, `await wllama.exit()` then **recreate** the
-   Wllama instance — do not rely on `exit()` leaving the instance reusable.
-3. `loadModelFromUrl()` the new file
-4. Re-enable UI
+2. If an engine exists, `await engine.unload()` (releases the GPU context or
+   the wllama worker), then drop the reference.
+3. Pick the engine for the tier (see the engine abstraction section below)
+   and `await engine.load(reportProgress)`.
+4. Re-enable UI; status badge shows `ready · GPU` or `ready · CPU`.
+
+Note: the wllama `exit()`-then-**recreate** dance (don't rely on `exit()`
+leaving the instance reusable) still happens — it now lives inside
+`WllamaEngine.unload()`, not `main.ts`.
 
 History is cleared on switch because different models have different chat
 templates and context windows; mixing histories across swaps caused
@@ -91,7 +103,59 @@ Selection is persisted to `localStorage` under `patty.tier`, default
 **Keeping the catalog in sync:** if you edit `MODELS` in `main.ts`, also
 edit `scripts/download-model.sh` so the downloader fetches the new files.
 The README's "Model switcher" table documents the current set — update
-that too.
+that too. If you touch a tier's `gpu` entry, keep
+`scripts/download-mlc-model.sh` in sync as well.
+
+## The engine abstraction (CPU wllama + GPU WebLLM)
+
+`src/main.ts` does not call wllama (or WebLLM) directly — it talks to an
+`Engine` (`src/engines/types.ts`). Two implementations:
+
+- **`WllamaEngine`** (`kind: 'cpu'`) — the original WASM/llama.cpp path.
+  Owns the OPFS-vs-blob load branch and `tokenize`/`detokenize` budgeting.
+- **`WebLLMEngine`** (`kind: 'gpu'`) — MLC/TVM models on **WebGPU** via
+  `@mlc-ai/web-llm`. wllama has **no GPU backend**, which is the whole
+  reason this second engine exists.
+
+**Engine selection** (`loadTier()`): prefer GPU when the tier has a `gpu`
+entry **and** `hasWebGPU()` is true; otherwise CPU. If a GPU load throws
+(e.g. the adapter lacks `shader-f16`), it falls back to `WllamaEngine` for
+that tier automatically. **All three tiers** now have a `gpu` entry — each
+is the MLC build of the same model family the tier runs on the CPU path:
+
+| Tier | CPU (GGUF) | GPU (MLC, q4f16_1) |
+|------|------------|--------------------|
+| Low | SmolLM2-360M | `SmolLM2-360M-Instruct-q4f16_1-MLC` |
+| Medium | Qwen2.5-0.5B | `Qwen2.5-0.5B-Instruct-q4f16_1-MLC` |
+| High | Gemma 3 1B | `gemma3-1b-it-q4f16_1-MLC` |
+
+The MLC repos differ in layout — Gemma 3 ships 15 shards + `tensor-cache.json`
++ `tokenizer.model`; the others ship `ndarray-cache.json` + `vocab.json`/
+`merges.txt` — so `download-mlc-model.sh` discovers each repo's file list from
+the HF API rather than hard-coding it. WebLLM 0.2.84 reads `tensor-cache.json`.
+
+**Hard rules for the WebLLM path — do not violate:**
+
+- **Local appConfig only — never a CDN.** WebLLM defaults to fetching
+  weights from the HuggingFace/MLC CDN. We bundle everything under
+  `public/mlc/` and pass an explicit `appConfig.model_list` whose `model`
+  and `model_lib` are `asset()` URLs. This is what keeps the offline / no-
+  network constraint intact. Do **not** drop the appConfig and rely on a
+  prebuilt model id (that would hit the CDN).
+- **Secure context.** `navigator.gpu` and WebLLM's Cache API only exist on
+  `https://` / `localhost`, so the GPU engine is implicitly unavailable on
+  plain-HTTP origins — `hasWebGPU()` returns false there and we use CPU.
+  No separate insecure-context handling is needed for the GPU path.
+- **Version pinning.** The MLC weights repo and the model-lib `.wasm` are
+  pinned to the installed `@mlc-ai/web-llm` (currently 0.2.84,
+  `web-llm-models/v0_2_84/base`). When bumping the dep, re-derive the URLs
+  from `prebuiltAppConfig` (see the header comment in
+  `scripts/download-mlc-model.sh`) and update both that script's `MODELS`
+  list and the `gpu` entries in `src/main.ts`.
+
+**Worker:** the GPU engine currently runs on the main thread (the `for await`
+stream keeps the UI responsive). `CreateWebWorkerMLCEngine` is the obvious
+follow-up if this is productionized.
 
 ## OPFS / secure-context fallback
 
@@ -101,7 +165,8 @@ expose to secure contexts (`https://`, `http://localhost`,
 `navigator.storage` is `undefined` and the default loader crashes with
 "Cannot read properties of undefined (reading 'getDirectory')".
 
-`src/main.ts` handles this by branching on `window.isSecureContext`:
+`WllamaEngine` (`src/engines/wllamaEngine.ts`) handles this by branching on
+`window.isSecureContext`:
 
 - **Secure context** → `wllama.loadModelFromUrl(url, ...)` (normal path,
   cached in OPFS).

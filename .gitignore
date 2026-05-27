@@ -1,5 +1,6 @@
 node_modules
 dist
 public/models/*.gguf
+public/mlc/
 .DS_Store
 *.log

@@ -1,21 +1,34 @@
-import { Wllama } from '@wllama/wllama';
 import { extractFile, type ExtractResult } from './fileExtract';
-
-const asset = (path: string) => new URL(path, document.baseURI).href;
-
-const WLLAMA_CONFIG_PATHS = {
-  'single-thread/wllama.wasm': asset('wllama/single-thread/wllama.wasm'),
-  'multi-thread/wllama.wasm': asset('wllama/multi-thread/wllama.wasm'),
-};
+import { hasWebGPU, type ChatMessage, type Engine } from './engines/types';
+import { WllamaEngine } from './engines/wllamaEngine';
+// WebLLMEngine is imported dynamically in loadTier() so @mlc-ai/web-llm
+// (several MB) is code-split into its own chunk and only fetched when the
+// GPU path is actually taken — CPU-only users never download it.
 
 type Tier = 'low' | 'medium' | 'high';
+
+// A GPU (WebLLM/WebGPU) variant of a tier. Present only on tiers that have
+// MLC weights bundled under public/mlc/. When set and WebGPU is available,
+// loadTier() prefers this over the CPU (wllama) GGUF path.
+//
+// All MLC assets are fetched by `npm run fetch-mlc` and pinned to the
+// installed @mlc-ai/web-llm (0.2.84). NOTE: weightsDir points at the parent
+// dir, but WebLLM's cleanModelUrl() appends "resolve/main/", so the files are
+// actually served from public/mlc/<id>/resolve/main/ (see
+// scripts/download-mlc-model.sh).
+type GpuModel = {
+  modelId: string; // MLC model_id (matches the weights' mlc-chat-config.json)
+  weightsDir: string; // dir under public/ with the MLC weight shards
+  modelLib: string; // compiled per-model WebGPU .wasm under public/
+};
 
 type ModelDef = {
   tier: Tier;
   label: string;
   family: string;
   sizeLabel: string;
-  file: string;
+  file: string; // GGUF for the wllama/CPU path
+  gpu?: GpuModel; // optional WebLLM/GPU path
 };
 
 const MODELS: Record<Tier, ModelDef> = {
@@ -25,6 +38,11 @@ const MODELS: Record<Tier, ModelDef> = {
     family: 'SmolLM2 360M',
     sizeLabel: '~230 MB',
     file: 'SmolLM2-360M-Instruct-Q4_K_M.gguf',
+    gpu: {
+      modelId: 'SmolLM2-360M-Instruct-q4f16_1-MLC',
+      weightsDir: 'mlc/SmolLM2-360M-Instruct-q4f16_1-MLC',
+      modelLib: 'mlc/libs/SmolLM2-360M-Instruct-q4f16_1_cs1k-webgpu.wasm',
+    },
   },
   medium: {
     tier: 'medium',
@@ -32,6 +50,11 @@ const MODELS: Record<Tier, ModelDef> = {
     family: 'Qwen 2.5 0.5B',
     sizeLabel: '~400 MB',
     file: 'qwen2.5-0.5b-instruct-q4_k_m.gguf',
+    gpu: {
+      modelId: 'Qwen2.5-0.5B-Instruct-q4f16_1-MLC',
+      weightsDir: 'mlc/Qwen2.5-0.5B-Instruct-q4f16_1-MLC',
+      modelLib: 'mlc/libs/Qwen2-0.5B-Instruct-q4f16_1_cs1k-webgpu.wasm',
+    },
   },
   high: {
     tier: 'high',
@@ -39,6 +62,11 @@ const MODELS: Record<Tier, ModelDef> = {
     family: 'Gemma 3 1B',
     sizeLabel: '~800 MB',
     file: 'google_gemma-3-1b-it-Q4_K_M.gguf',
+    gpu: {
+      modelId: 'gemma3-1b-it-q4f16_1-MLC',
+      weightsDir: 'mlc/gemma3-1b-it-q4f16_1-MLC',
+      modelLib: 'mlc/libs/gemma3-1b-it-q4f16_1_cs1k-webgpu.wasm',
+    },
   },
 };
 
@@ -55,8 +83,6 @@ const RESPONSE_RESERVE_TOKENS = 768;
 const SYSTEM_PROMPT =
   'You are a helpful, concise assistant named Patty, running entirely offline in the user\'s browser. There is no internet, there is only you.';
 
-type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
-
 let history: ChatMessage[] = [{ role: 'system', content: SYSTEM_PROMPT }];
 
 const $status = document.getElementById('status') as HTMLSpanElement;
@@ -66,6 +92,7 @@ const $input = document.getElementById('input') as HTMLTextAreaElement;
 const $send = document.getElementById('send') as HTMLButtonElement;
 const $tierSwitcher = document.getElementById('tier-switcher') as HTMLElement;
 const $modelName = document.getElementById('model-name') as HTMLElement;
+const $engineBadge = document.getElementById('engine-badge') as HTMLElement;
 const $attach = document.getElementById('attach') as HTMLButtonElement;
 const $fileInput = document.getElementById('file-input') as HTMLInputElement;
 const $attachmentArea = document.getElementById('attachment-area') as HTMLElement;
@@ -147,7 +174,7 @@ function showLoader(model: ModelDef) {
   $messages.appendChild(el);
 }
 
-function updateLoader(loaded: number, total: number) {
+function updateLoader(loaded: number, total: number, text?: string) {
   const loader = document.getElementById('loader');
   if (!loader) return;
   const fill = loader.querySelector<HTMLElement>('.loader-fill');
@@ -156,9 +183,10 @@ function updateLoader(loaded: number, total: number) {
     loader.classList.remove('indeterminate');
     const pct = Math.round((loaded / total) * 100);
     if (fill) fill.style.width = `${pct}%`;
-    if (pctEl) pctEl.textContent = `${pct}%`;
+    // WebLLM supplies a human-readable status; prefer it over the bare %.
+    if (pctEl) pctEl.textContent = text ?? `${pct}%`;
   } else {
-    if (pctEl) pctEl.textContent = `${(loaded / 1048576).toFixed(1)} MB`;
+    if (pctEl) pctEl.textContent = text ?? `${(loaded / 1048576).toFixed(1)} MB`;
   }
 }
 
@@ -249,43 +277,19 @@ async function handleFilePicked(file: File) {
   }
 
   // Budget extracted text against the model's context window so the chat
-  // template + response still have room. Truncate from the end if needed.
+  // template + response still have room. The active engine truncates from the
+  // end if needed (wllama tokenizes; WebLLM char-estimates).
   const budget = Math.max(256, MODEL_N_CTX - RESPONSE_RESERVE_TOKENS);
-  let tokens: number[] = [];
-  try {
-    tokens = await wllama.tokenize(rawText);
-  } catch (err) {
-    console.warn('tokenize failed, falling back to char estimate', err);
-  }
-  let finalText = rawText;
-  let tokenCount = tokens.length || Math.ceil(rawText.length / 4);
-  let truncated = false;
-  if (tokens.length > budget) {
-    const kept = tokens.slice(0, budget);
-    try {
-      finalText = await wllama.detokenize(kept, true);
-    } catch {
-      // detokenize can fail on odd byte boundaries — fall back to char-cut.
-      finalText = rawText.slice(0, budget * 4);
-    }
-    tokenCount = budget;
-    truncated = true;
-  } else if (!tokens.length) {
-    // No tokenizer available — use a conservative char-based truncation.
-    const charBudget = budget * 4;
-    if (rawText.length > charBudget) {
-      finalText = rawText.slice(0, charBudget);
-      tokenCount = budget;
-      truncated = true;
-    }
-  }
+  const budgeted = engine
+    ? await engine.budgetText(rawText, budget)
+    : { text: rawText, tokenCount: Math.ceil(rawText.length / 4), truncated: false };
 
   pendingAttachment = {
     name: file.name,
     sizeBytes: file.size,
-    text: finalText,
-    tokenCount,
-    truncated,
+    text: budgeted.text,
+    tokenCount: budgeted.tokenCount,
+    truncated: budgeted.truncated,
   };
   renderAttachmentPill(pendingAttachment);
   $input.focus();
@@ -326,78 +330,82 @@ function highlightTier(tier: Tier) {
   }
 }
 
-let wllama = new Wllama(WLLAMA_CONFIG_PATHS);
+let engine: Engine | null = null;
 let currentTier: Tier = readStoredTier();
+let modelReady = false;
 
-// Wllama's default model loader caches GGUFs in OPFS, which browsers only
-// expose to secure contexts (https:// or localhost). On a plain-http origin
-// we stream the file ourselves and hand a Blob directly to loadModel(),
-// bypassing OPFS entirely. Trade-off: no persistent cache — relies on the
-// browser's HTTP cache for repeat loads.
-const canUseOpfs = window.isSecureContext;
+function setReadyStatus() {
+  setStatus(engine?.kind === 'gpu' ? 'ready · GPU' : 'ready · CPU');
+}
 
-async function fetchModelBlob(
-  url: string,
-  onProgress: (loaded: number, total: number) => void,
-): Promise<Blob> {
-  const res = await fetch(url);
-  if (!res.ok) {
-    throw new Error(`fetch ${url} failed: HTTP ${res.status} ${res.statusText}`);
-  }
-  const total = Number(res.headers.get('content-length') || 0);
-  if (!res.body) return res.blob();
-  const reader = res.body.getReader();
-  const chunks: BlobPart[] = [];
-  let loaded = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    loaded += value.byteLength;
-    onProgress(loaded, total);
-  }
-  return new Blob(chunks);
+// Compact engine indicator for the tier-bar. The verbose #status badge is
+// hidden on narrow screens, so this is how mobile surfaces GPU vs CPU.
+// Empty string => hidden (CSS), used while (re)loading before a kind is known.
+function setEngineBadge(kind: Engine['kind'] | null) {
+  $engineBadge.textContent = kind ? kind.toUpperCase() : '';
+  $engineBadge.dataset.kind = kind ?? '';
 }
 
 async function loadTier(tier: Tier) {
   const model = MODELS[tier];
-  const modelUrl = asset(`models/${model.file}`);
   currentTier = tier;
+  modelReady = false;
   saveTier(tier);
   highlightTier(tier);
   setModelLabel(model);
+  setEngineBadge(null);
   setUiEnabled(false);
   clearMessages();
   showLoader(model);
 
-  if (wllama.isModelLoaded()) {
+  // Tear down any previous engine (releases the GPU context / wllama worker).
+  if (engine) {
     setStatus('unloading…');
     try {
-      await wllama.exit();
+      await engine.unload();
     } catch (err) {
-      console.warn('wllama.exit() failed — recreating instance', err);
+      console.warn('engine unload failed', err);
     }
-    wllama = new Wllama(WLLAMA_CONFIG_PATHS);
+    engine = null;
   }
 
-  setStatus(`loading ${model.label.toLowerCase()}…`);
-  const reportProgress = (loaded: number, total: number) => {
+  const reportProgress = (loaded: number, total: number, text?: string) => {
     const pct = total ? Math.round((loaded / total) * 100) : 0;
     setStatus(`loading ${model.label.toLowerCase()}… ${pct}%`);
-    updateLoader(loaded, total);
+    updateLoader(loaded, total, text);
   };
+
+  // Prefer the GPU (WebLLM) path when this tier has MLC weights bundled and
+  // the browser exposes WebGPU; otherwise use the CPU (wllama) GGUF path.
+  const wantGpu = !!model.gpu && (await hasWebGPU());
+
+  setStatus(`loading ${model.label.toLowerCase()}…`);
   try {
-    if (canUseOpfs) {
-      await wllama.loadModelFromUrl(modelUrl, {
-        n_ctx: MODEL_N_CTX,
-        progressCallback: ({ loaded, total }) => reportProgress(loaded, total),
-      });
+    if (wantGpu) {
+      try {
+        const { WebLLMEngine } = await import('./engines/webllmEngine');
+        engine = new WebLLMEngine({ ...model.gpu!, nCtx: MODEL_N_CTX });
+        await engine.load(reportProgress);
+      } catch (gpuErr) {
+        // WebGPU is present but the GPU load failed (e.g. the adapter lacks
+        // shader-f16) — fall back to the CPU model for this tier.
+        console.warn('GPU load failed — falling back to CPU', gpuErr);
+        try {
+          await engine?.unload();
+        } catch {
+          /* ignore */
+        }
+        engine = new WllamaEngine(model.file, MODEL_N_CTX);
+        await engine.load(reportProgress);
+      }
     } else {
-      const blob = await fetchModelBlob(modelUrl, reportProgress);
-      await wllama.loadModel([blob], { n_ctx: MODEL_N_CTX });
+      engine = new WllamaEngine(model.file, MODEL_N_CTX);
+      await engine.load(reportProgress);
     }
     hideLoader();
-    setStatus('ready');
+    modelReady = true;
+    setReadyStatus();
+    setEngineBadge(engine.kind);
     $input.placeholder = 'Ask anything…';
     setUiEnabled(true);
     $input.focus();
@@ -408,7 +416,7 @@ async function loadTier(tier: Tier) {
     const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
     appendMessage(
       'assistant',
-      `Model load failed.\n\n${msg}\n\nModel URL: ${modelUrl}\nCheck browser console for full stack. If the file is missing, run \`npm run fetch-model\`.`,
+      `Model load failed.\n\n${msg}\n\nCheck the browser console for the full stack. If model files are missing, run \`npm run fetch-model\` (CPU) or \`npm run fetch-mlc\` (GPU).`,
     );
     // Re-enable the switcher so the user can try a different tier.
     for (const btn of $tierSwitcher.querySelectorAll<HTMLButtonElement>('button')) {
@@ -440,26 +448,20 @@ async function sendPrompt(text: string) {
     msgEl.querySelector('.typing-dots')?.remove();
   };
   try {
-    const stream = await wllama.createChatCompletion(history, {
-      nPredict: 512,
-      stream: true,
-      sampling: {
-        temp: 0.7,
-        top_p: 0.9,
+    if (!engine) throw new Error('No model loaded');
+    full = await engine.chat(
+      history,
+      (text) => {
+        stopTyping();
+        full = text; // keep partial output so a mid-stream error preserves it
+        body.textContent = text;
+        $messages.scrollTop = $messages.scrollHeight;
       },
-    });
-    const decoder = new TextDecoder();
-    for await (const chunk of stream) {
-      const piece = decoder.decode(chunk.piece, { stream: true });
-      if (!piece) continue;
-      if (full === '') stopTyping();
-      full += piece;
-      body.textContent = full;
-      $messages.scrollTop = $messages.scrollHeight;
-    }
+      { maxTokens: 512, temp: 0.7, topP: 0.9 },
+    );
     stopTyping();
     history.push({ role: 'assistant', content: full });
-    setStatus('ready');
+    setReadyStatus();
   } catch (err) {
     console.error(err);
     stopTyping();
@@ -480,7 +482,7 @@ function initTierSwitcher() {
     btn.innerHTML = `<span class="t-label">${model.label}</span><span class="t-family">${model.family}</span>`;
     btn.title = `${model.family} (${model.sizeLabel})`;
     btn.addEventListener('click', () => {
-      if (tier === currentTier && wllama.isModelLoaded()) return;
+      if (tier === currentTier && modelReady) return;
       void loadTier(tier);
     });
     $tierSwitcher.appendChild(btn);

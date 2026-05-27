@@ -49,14 +49,20 @@ pattyllm/
 ├── tsconfig.json              # TypeScript config
 ├── vite.config.ts             # base: './' + COOP/COEP + static-copy
 ├── scripts/
-│   └── download-model.sh      # One-time GGUF download into public/models/
+│   ├── download-model.sh      # One-time GGUF download into public/models/
+│   └── download-mlc-model.sh  # One-time MLC/GPU download into public/mlc/
 ├── public/
 │   ├── assets/
 │   │   └── logo.svg           # Brand logo (served at ./assets/logo.svg)
-│   └── models/
-│       └── *.gguf             # Model weights (git-ignored)
+│   ├── models/
+│   │   └── *.gguf             # CPU (wllama) model weights (git-ignored)
+│   └── mlc/                   # GPU (WebLLM) weights + .wasm lib (git-ignored)
 └── src/
-    ├── main.ts                # App logic: wllama init + chat loop
+    ├── main.ts                # App logic: engine selection + chat loop
+    ├── engines/               # Engine abstraction (CPU + GPU backends)
+    │   ├── types.ts           # Engine interface, hasWebGPU(), budgeting
+    │   ├── wllamaEngine.ts    # CPU backend (wllama / WASM)
+    │   └── webllmEngine.ts    # GPU backend (WebLLM / WebGPU)
     ├── style.css              # Butter-yellow theme + font faces
     └── assets/
         └── fonts/
@@ -217,6 +223,9 @@ Patty ships with three tiers wired up in the header as a segmented control:
 | Medium | Qwen 2.5 0.5B Instruct (Q4_K_M) | ~400 MB | Good size/quality. |
 | High | Gemma 3 1B Instruct (Q4_K_M) | ~800 MB | Slowest, most coherent. |
 
+All three tiers also have an optional [GPU variant](#experimental-gpu-acceleration-webgpu--webllm)
+used automatically when WebGPU is available.
+
 Clicking a tier unloads the current model, loads the new one, and clears the
 chat history (different models have different chat templates and context
 windows, so mixing histories would be confusing). The last-used tier is saved
@@ -235,6 +244,54 @@ supported by the bundled wllama's llama.cpp build will work.
 Practical ceiling: keep each file under ~1.5 GB for a reasonable first-load
 experience, and be aware that some older devices cap WASM memory near 2–4 GB,
 which limits how large a model the app can actually load.
+
+### Experimental: GPU acceleration (WebGPU / WebLLM)
+
+The default engine is wllama, which runs **on the CPU** (WASM). wllama has no
+GPU backend, so Patty also bundles a second engine — [WebLLM](https://github.com/mlc-ai/web-llm)
+(MLC/TVM) — which runs on the **GPU via WebGPU**. The two sit behind a small
+`Engine` abstraction in `src/engines/`; `src/main.ts` never talks to either
+backend directly.
+
+**All three tiers** have a GPU variant — each is the MLC build of the same
+model the tier runs on the CPU:
+
+| Tier | GPU model (MLC, q4f16_1) |
+| --- | --- |
+| Low | `SmolLM2-360M-Instruct-q4f16_1-MLC` |
+| Medium | `Qwen2.5-0.5B-Instruct-q4f16_1-MLC` |
+| High | `gemma3-1b-it-q4f16_1-MLC` |
+
+When you select a tier, Patty uses the GPU if WebGPU is available and falls
+back to CPU otherwise. The status badge shows which engine is active
+(`READY · GPU` / `READY · CPU`).
+
+GPU weights are **separate from the GGUFs** (MLC format, not GGUF) and are
+**not** downloaded by `npm run fetch-model`. Fetch them once:
+
+```bash
+npm run fetch-mlc   # ~1.4 GB into public/mlc/ (weights + compiled WebGPU libs)
+```
+
+Notes and caveats:
+
+- **Self-hosted, offline.** Like the GGUFs, the MLC weights and the per-model
+  `.wasm` library are served locally from `public/mlc/` — Patty never reaches a
+  CDN at runtime. After the first load WebLLM also caches the weights in the
+  browser's Cache API.
+- **Secure context required.** `navigator.gpu` (and the Cache API) only exist
+  on `https://` or `localhost`. On a plain-HTTP origin WebGPU is unavailable,
+  so Patty stays on the CPU engine — consistent with the OPFS fallback below.
+- **q4f16_1 needs `shader-f16`.** Most modern GPUs support it; if an adapter
+  doesn't, the GPU load throws and Patty falls back to the CPU model for that
+  tier automatically.
+- **Version-pinned.** The weights repos and the model-lib `.wasm` files are
+  pinned to `@mlc-ai/web-llm` 0.2.84 (`web-llm-models/v0_2_84/base`). If you
+  bump the dependency, re-derive the URLs (see the comment in
+  `scripts/download-mlc-model.sh`) and update the `gpu` entries in
+  `src/main.ts`.
+- Set a long `Cache-Control` on `public/mlc/**` in production, same as the
+  `.gguf` files.
 
 ## Browser support
 
@@ -256,7 +313,8 @@ server (local or remote).
 | `npm run dev` | Start Vite dev server with HMR and COOP/COEP headers |
 | `npm run build` | Typecheck and build to `dist/` |
 | `npm run preview` | Serve `dist/` locally for a production smoke test |
-| `npm run fetch-model` | Download the GGUF model into `public/models/` |
+| `npm run fetch-model` | Download the GGUF (CPU) models into `public/models/` |
+| `npm run fetch-mlc` | Download the GPU (WebGPU/WebLLM) model into `public/mlc/` |
 
 ## Credits
 
