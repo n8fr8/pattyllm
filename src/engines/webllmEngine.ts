@@ -7,6 +7,7 @@ import {
 } from '@mlc-ai/web-llm';
 import {
   charEstimateBudget,
+  charEstimateCount,
   type BudgetedText,
   type ChatMessage,
   type ChatOptions,
@@ -40,6 +41,10 @@ export class WebLLMEngine implements Engine {
 
   constructor(private readonly cfg: WebLLMModelConfig) {}
 
+  get contextTokens(): number {
+    return this.cfg.nCtx;
+  }
+
   async load(onProgress: LoadProgress): Promise<void> {
     const appConfig: AppConfig = {
       model_list: [
@@ -47,7 +52,24 @@ export class WebLLMEngine implements Engine {
           model: asset(this.cfg.weightsDir),
           model_id: this.cfg.modelId,
           model_lib: asset(this.cfg.modelLib),
-          overrides: { context_window_size: this.cfg.nCtx },
+          overrides: {
+            // WebLLM requires exactly one of context_window_size /
+            // sliding_window_size to be positive. Sliding-window models (e.g.
+            // Gemma 3, sliding_window_size: 512 in its config) would otherwise
+            // conflict with our context_window_size override and throw a
+            // WindowSizeConfigurationError. Forcing sliding_window_size: -1 uses
+            // full-context mode with our nCtx — matching MLC's own prebuilt
+            // gemma3 override — and is a harmless no-op for models that already
+            // ship sliding_window_size: -1 (Qwen, SmolLM2).
+            context_window_size: this.cfg.nCtx,
+            sliding_window_size: -1,
+            // The MLC configs ship repetition_penalty: 1 (i.e. off), so small
+            // 4-bit models loop badly ("It was… It was… It It It"). llama.cpp
+            // (the CPU path) applies a repeat penalty by default, which is why
+            // the same model behaves on CPU but degenerates on GPU. Match that
+            // default here so GPU output is coherent.
+            repetition_penalty: 1.1,
+          },
         },
       ],
     };
@@ -86,6 +108,11 @@ export class WebLLMEngine implements Engine {
   // only ever reached for attachment budgeting, where an estimate is fine.
   async budgetText(text: string, maxTokens: number): Promise<BudgetedText> {
     return charEstimateBudget(text, maxTokens);
+  }
+
+  // No tokenizer exposed here, so estimate from character length.
+  async countTokens(text: string): Promise<number> {
+    return charEstimateCount(text);
   }
 
   async unload(): Promise<void> {

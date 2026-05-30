@@ -76,9 +76,22 @@ const TIER_STORAGE_KEY = 'patty.tier';
 // Bumped from the wllama default of 1024 so attached files have room to fit.
 // All three bundled models comfortably support 4K context.
 const MODEL_N_CTX = 1024;
+// The GPU (WebLLM) path gets a larger window than the CPU/WASM path. WebLLM
+// keeps the KV cache across turns and, in full-context mode, silently halts
+// generation once filledKVCacheLength hits context_window_size (finish reason
+// "length", logged not thrown) — at 1024 that exhausts after one or two
+// replies. 4096 matches MLC's own prebuilt overrides for these models and the
+// GPU has the memory; the CPU path stays at 1024 to keep WASM memory modest.
+const GPU_N_CTX = 4096;
 // Reserve headroom for the response and chat template overhead when deciding
 // whether an attachment needs to be truncated.
 const RESPONSE_RESERVE_TOKENS = 768;
+// Tokens the model may generate per reply (passed to engine.chat()).
+const CHAT_MAX_TOKENS = 512;
+// Safety margin (BOS, system prefix, per-turn role markers, the generation-
+// prompt suffix) added on top of CHAT_MAX_TOKENS when trimming history, so the
+// prompt never crowds the reply out of the context window.
+const PROMPT_TOKEN_MARGIN = 96;
 
 const SYSTEM_PROMPT =
   'You are a helpful, concise assistant named Patty, running entirely offline in the user\'s browser. There is no internet, there is only you.';
@@ -276,10 +289,12 @@ async function handleFilePicked(file: File) {
     return;
   }
 
-  // Budget extracted text against the model's context window so the chat
-  // template + response still have room. The active engine truncates from the
-  // end if needed (wllama tokenizes; WebLLM char-estimates).
-  const budget = Math.max(256, MODEL_N_CTX - RESPONSE_RESERVE_TOKENS);
+  // Budget extracted text against the active engine's context window so the
+  // chat template + response still have room. The engine truncates from the
+  // end if needed (wllama tokenizes; WebLLM char-estimates). Falls back to the
+  // CPU window if no engine is loaded yet.
+  const ctx = engine?.contextTokens ?? MODEL_N_CTX;
+  const budget = Math.max(256, ctx - RESPONSE_RESERVE_TOKENS);
   const budgeted = engine
     ? await engine.budgetText(rawText, budget)
     : { text: rawText, tokenCount: Math.ceil(rawText.length / 4), truncated: false };
@@ -384,7 +399,7 @@ async function loadTier(tier: Tier) {
     if (wantGpu) {
       try {
         const { WebLLMEngine } = await import('./engines/webllmEngine');
-        engine = new WebLLMEngine({ ...model.gpu!, nCtx: MODEL_N_CTX });
+        engine = new WebLLMEngine({ ...model.gpu!, nCtx: GPU_N_CTX });
         await engine.load(reportProgress);
       } catch (gpuErr) {
         // WebGPU is present but the GPU load failed (e.g. the adapter lacks
@@ -425,6 +440,47 @@ async function loadTier(tier: Tier) {
   }
 }
 
+// Trim chat history so the prompt fits the engine's context window, leaving
+// room for the reply. Without this the KV cache fills across turns and
+// generation silently halts (WebLLM stops at finish reason "length") or
+// overflows (wllama). Keeps the system prompt plus as many of the most-recent
+// messages as fit, dropping the oldest turns first. The on-screen transcript
+// is unaffected — this only bounds what the model is asked to attend to.
+async function trimHistoryToFit(
+  eng: Engine,
+  msgs: ChatMessage[],
+): Promise<ChatMessage[]> {
+  const budget = eng.contextTokens - CHAT_MAX_TOKENS - PROMPT_TOKEN_MARGIN;
+  if (budget <= 0) return msgs; // context too small to trim sensibly
+
+  const system = msgs[0]?.role === 'system' ? msgs[0] : null;
+  const rest = system ? msgs.slice(1) : msgs;
+
+  // Each message also costs a few tokens of chat-template scaffolding.
+  const PER_MESSAGE_OVERHEAD = 8;
+  const cost = async (m: ChatMessage) =>
+    (await eng.countTokens(m.content)) + PER_MESSAGE_OVERHEAD;
+
+  let used = system ? await cost(system) : 0;
+  const keptReversed: ChatMessage[] = [];
+  for (let i = rest.length - 1; i >= 0; i--) {
+    const c = await cost(rest[i]);
+    // Always keep the most recent message (the current prompt), even if it
+    // alone exceeds the budget (e.g. a large attachment).
+    if (keptReversed.length > 0 && used + c > budget) break;
+    used += c;
+    keptReversed.push(rest[i]);
+  }
+  keptReversed.reverse();
+  // Don't leave the post-system history starting on a dangling assistant turn
+  // whose user message was trimmed away — some chat templates dislike it.
+  while (keptReversed.length && keptReversed[0].role === 'assistant') {
+    keptReversed.shift();
+  }
+
+  return system ? [system, ...keptReversed] : keptReversed;
+}
+
 async function sendPrompt(text: string) {
   const attachment = pendingAttachment;
   const promptText = attachment
@@ -449,6 +505,8 @@ async function sendPrompt(text: string) {
   };
   try {
     if (!engine) throw new Error('No model loaded');
+    // Drop oldest turns that no longer fit before handing history to the model.
+    history = await trimHistoryToFit(engine, history);
     full = await engine.chat(
       history,
       (text) => {
@@ -457,7 +515,7 @@ async function sendPrompt(text: string) {
         body.textContent = text;
         $messages.scrollTop = $messages.scrollHeight;
       },
-      { maxTokens: 512, temp: 0.7, topP: 0.9 },
+      { maxTokens: CHAT_MAX_TOKENS, temp: 0.7, topP: 0.9 },
     );
     stopTyping();
     history.push({ role: 'assistant', content: full });

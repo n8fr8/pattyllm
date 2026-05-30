@@ -30,6 +30,10 @@ export interface Engine {
   // 'cpu' = wllama/WASM, 'gpu' = WebLLM/WebGPU. Drives the status label.
   readonly kind: 'cpu' | 'gpu';
 
+  // The model's context window, in tokens. main.ts budgets chat history and
+  // attachment text against this so the prompt never crowds out the response.
+  readonly contextTokens: number;
+
   // Load the model. Reports progress; resolves when ready to chat.
   load(onProgress: LoadProgress): Promise<void>;
 
@@ -45,6 +49,11 @@ export interface Engine {
   // Encapsulates tokenize/detokenize so callers don't depend on a backend
   // having a tokenizer (WebLLM doesn't expose one — it char-estimates).
   budgetText(text: string, maxTokens: number): Promise<BudgetedText>;
+
+  // Count the tokens in `text`. Real tokenization on wllama; a ~4-chars/token
+  // estimate on WebLLM (which exposes no tokenizer). Used to trim chat history
+  // to fit the context window.
+  countTokens(text: string): Promise<number>;
 
   // Release the model / GPU context.
   unload(): Promise<void>;
@@ -66,6 +75,11 @@ export async function hasWebGPU(): Promise<boolean> {
   }
 }
 
+// ~4-chars-per-token estimate — the shared fallback when no tokenizer exists.
+export function charEstimateCount(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
 // Char-based budgeting fallback used when no tokenizer is available. Mirrors
 // the ~4-chars-per-token heuristic the app used before the engine split.
 export function charEstimateBudget(text: string, maxTokens: number): BudgetedText {
@@ -73,5 +87,5 @@ export function charEstimateBudget(text: string, maxTokens: number): BudgetedTex
   if (text.length > charBudget) {
     return { text: text.slice(0, charBudget), tokenCount: maxTokens, truncated: true };
   }
-  return { text, tokenCount: Math.ceil(text.length / 4), truncated: false };
+  return { text, tokenCount: charEstimateCount(text), truncated: false };
 }

@@ -1,6 +1,7 @@
 import { Wllama } from '@wllama/wllama';
 import {
   charEstimateBudget,
+  charEstimateCount,
   type BudgetedText,
   type ChatMessage,
   type ChatOptions,
@@ -54,6 +55,10 @@ export class WllamaEngine implements Engine {
     private readonly modelFile: string,
     private readonly nCtx: number,
   ) {}
+
+  get contextTokens(): number {
+    return this.nCtx;
+  }
 
   async load(onProgress: LoadProgress): Promise<void> {
     const modelUrl = asset(`models/${this.modelFile}`);
@@ -109,6 +114,15 @@ export class WllamaEngine implements Engine {
       finalText = text.slice(0, maxTokens * 4);
     }
     return { text: finalText, tokenCount: maxTokens, truncated: true };
+  }
+
+  async countTokens(text: string): Promise<number> {
+    try {
+      return (await this.wllama.tokenize(text)).length;
+    } catch (err) {
+      console.warn('tokenize failed, falling back to char estimate', err);
+      return charEstimateCount(text);
+    }
   }
 
   async unload(): Promise<void> {
