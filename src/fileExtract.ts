@@ -87,8 +87,12 @@ async function extractEpub(file: File): Promise<string> {
   const parts: string[] = [];
   for (const href of spineHrefs) {
     const cleanHref = href.split('#')[0];
-    const path = normalizeEpubPath(opfDir + cleanHref);
-    const entry = zip.file(path);
+    // Manifest hrefs are URLs, so file names with spaces or non-ASCII
+    // characters are percent-encoded ("Chapter%201.xhtml"), while the zip
+    // entry uses the plain name. Try the decoded path first, then the raw one.
+    const entry =
+      zip.file(normalizeEpubPath(opfDir + decodeHref(cleanHref))) ??
+      zip.file(normalizeEpubPath(opfDir + cleanHref));
     if (!entry) continue;
     const html = await entry.async('text');
     const htmlDoc = parser.parseFromString(html, 'application/xhtml+xml');
@@ -100,6 +104,14 @@ async function extractEpub(file: File): Promise<string> {
     if (text) parts.push(text.replace(/\s+\n/g, '\n').replace(/\n{3,}/g, '\n\n'));
   }
   return parts.join('\n\n');
+}
+
+function decodeHref(href: string): string {
+  try {
+    return decodeURIComponent(href);
+  } catch {
+    return href; // malformed escape such as a bare "%": use the href as is
+  }
 }
 
 function normalizeEpubPath(path: string): string {
